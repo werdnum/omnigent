@@ -249,16 +249,29 @@ def test_spawn_env_names_a_row_auth_variable(monkeypatch: pytest.MonkeyPatch) ->
     assert "HARNESS_ACP_ENV_PASSTHROUGH" not in env
 
 
-def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The real Grok row must forward the key its auth hint advertises.
+@pytest.mark.parametrize(
+    ("harness", "env_var"),
+    [
+        ("antigravity-acp", "GEMINI_API_KEY"),
+        ("grok", "XAI_API_KEY"),
+    ],
+)
+def test_keyed_catalog_row_passes_through_its_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: str,
+    env_var: str,
+) -> None:
+    """Catalog rows advertising an API-key path must forward that key.
 
-    ``XAI_API_KEY`` is the documented API-key path for Grok Build, and an
-    API-key-only user has no OAuth login to fall back on.
+    An API-key-only user has no browser/OAuth login to fall back on, so the
+    deny-by-default ACP spawn env must forward the row's declared key while
+    still stripping unrelated provider credentials.
     """
-    row = ACP_CLI_HARNESSES["grok"]
-    assert "XAI_API_KEY" in row.install.auth_hint
-    env = _build_acp_cli_spawn_env(_spec("grok"), harness="grok")
-    assert "XAI_API_KEY" in env["HARNESS_ACP_ENV_PASSTHROUGH"].split(",")
+    row = ACP_CLI_HARNESSES[harness]
+    assert row.install.auth_hint is not None
+    assert env_var in row.install.auth_hint
+    env = _build_acp_cli_spawn_env(_spec(harness), harness=harness)
+    assert env_var in env["HARNESS_ACP_ENV_PASSTHROUGH"].split(",")
 
     from omnigent.inner.acp_executor import AcpExecutor
     from omnigent.inner.acp_harness import _build_acp_executor
@@ -267,12 +280,12 @@ def test_grok_row_passes_through_its_api_key(monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("XAI_API_KEY", "example-xai-value")
+    monkeypatch.setenv(env_var, f"example-{harness}-value")
     monkeypatch.setenv("UNRELATED_API_KEY", "example-unrelated-value")
     executor = _build_acp_executor()
     assert isinstance(executor, AcpExecutor)
     child_env = executor._build_spawn_env()
-    assert child_env.get("XAI_API_KEY") == "example-xai-value"
+    assert child_env.get(env_var) == f"example-{harness}-value"
     assert "UNRELATED_API_KEY" not in child_env
 
 
@@ -375,6 +388,34 @@ def test_setup_drill_in_names_install_and_login(
         assert row.login_command in out
     # Tells the user how to actually launch it.
     assert f"--harness {name}" in out
+
+
+def test_setup_drill_in_flags_cli_below_row_min_version(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An installed vendor CLI older than the row's ``min_version`` reads as an upgrade."""
+    import subprocess
+
+    from omnigent import cli_config
+    from omnigent.onboarding import harness_install
+
+    row = ACP_CLI_HARNESSES["antigravity-acp"]
+    assert row.install.min_version == "1.5.0"
+    monkeypatch.setattr(harness_install.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def _old_version(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[1:] == ["--version"], argv
+        return subprocess.CompletedProcess(args=argv, returncode=0, stdout="1.4.11\n", stderr="")
+
+    monkeypatch.setattr(harness_install, "run_isolated", _old_version)
+    cli_config._show_acp_cli_harness("antigravity-acp")
+
+    out = capsys.readouterr().out
+    assert "1.4.11 is unsupported" in out
+    assert ">=1.5.0" in out
+    assert (row.install.install_hint or row.binary) in out
+    assert "found on PATH" not in out
 
 
 def test_setup_drill_in_ignores_unknown_row() -> None:
